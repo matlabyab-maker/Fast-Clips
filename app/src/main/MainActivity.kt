@@ -160,7 +160,7 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(255, 210, 35))
             textSize = 14f
             gravity = Gravity.CENTER
-            singleLine = true
+            isSingleLine = true
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             imeOptions = EditorInfo.IME_ACTION_DONE
             setPadding(dp(4), 0, dp(4), 0)
@@ -207,7 +207,7 @@ class MainActivity : Activity() {
             overScrollMode = View.OVER_SCROLL_NEVER
         }
         storyboardGrid = GridLayout(this).apply { columnCount = columns; useDefaultMargins = false }
-        storyboardScroll.addView(storyboardGrid, ScrollView.LayoutParams(-1, -2))
+        storyboardScroll.addView(storyboardGrid, FrameLayout.LayoutParams(-1, -2))
         storyboardRow.addView(storyboardScroll, LinearLayout.LayoutParams(0, -1, 1f))
         storyboardHandle = ScrollHandleView(this, storyboardScroll, storyboardGrid)
         storyboardRow.addView(storyboardHandle, LinearLayout.LayoutParams(dp(24), -1))
@@ -420,7 +420,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun rebuildAll() {
+       private fun rebuildAll() {
         rebuildStoryboard()
     }
 
@@ -832,7 +832,3 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 }
-
-      
- rebuildStoryboard() {
-        fr
