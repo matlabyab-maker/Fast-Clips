@@ -5,6 +5,9 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -17,6 +20,7 @@ import android.provider.DocumentsContract
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.*
 import java.io.File
 import java.io.FileInputStream
@@ -33,18 +37,23 @@ class MainActivity : Activity() {
     private val selectedClips = mutableSetOf<Int>()
     private val selectedFrames = mutableSetOf<Int>()
     private lateinit var player: VideoView
+    private lateinit var playerPoster: ImageView
     private lateinit var status: TextView
     private lateinit var clipGrid: GridLayout
     private lateinit var storyboardGrid: GridLayout
     private lateinit var storyboardScroll: ScrollView
+    private lateinit var storyboardHandle: ScrollHandleView
+    private lateinit var outputLocationLabel: TextView
+    private lateinit var playPauseButton: Button
     private lateinit var timeSpinner: Spinner
     private lateinit var columnSpinner: Spinner
     private var columns = 3
     private var intervalSeconds = 3
     private var rangeMode = 0 // 0 off, 1 select, -1 deselect
     private var rangeAnchor = -1
+    private var playerRequestId = 0
     private var outputTree: Uri? = null
-    private var outputFolderName = "Fast Clips Folder"
+    private val prefs by lazy { getSharedPreferences("fast_clips_settings", MODE_PRIVATE) }
 
     private val pickVideos = 1001
     private val pickOutputTree = 1002
@@ -53,6 +62,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.rgb(15, 24, 48)
         window.navigationBarColor = Color.BLACK
+        outputTree = prefs.getString("output_tree_uri", null)?.let { Uri.parse(it) }
         buildUi()
     }
 
@@ -66,6 +76,8 @@ class MainActivity : Activity() {
             isFillViewport = true
             isVerticalScrollBarEnabled = true
             isHorizontalScrollBarEnabled = false
+            isScrollbarFadingEnabled = false
+            scrollBarSize = dp(10)
             addView(page)
         }
 
@@ -75,20 +87,55 @@ class MainActivity : Activity() {
             "Output" to { showOutputSettings() },
             "Audio" to { showAudioInfo() },
             "Settings" to { showSettings() }
-        ).forEach { (label, action) -> top.addView(button(label, action), gridCell(1f, 46)) }
+        ).forEach { (label, action) -> top.addView(button(label, action), gridCell(1f, 58)) }
         page.addView(top)
 
+        val playerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val playerBox = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         player = VideoView(this).apply {
             setBackgroundColor(Color.BLACK)
             keepScreenOn = true
         }
-        page.addView(player, LinearLayout.LayoutParams(-1, 190).apply { topMargin = 6; bottomMargin = 4 })
+        playerPoster = ImageView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+        }
+        playerBox.addView(player, FrameLayout.LayoutParams(-1, -1))
+        playerBox.addView(playerPoster, FrameLayout.LayoutParams(-1, -1))
+        playerRow.addView(playerBox, LinearLayout.LayoutParams(0, dp(218), 1f))
 
-        val playback = GridLayout(this).apply { columnCount = 3 }
-        playback.addView(button("Previous") { playClip((currentIndex() - 1).coerceAtLeast(0)) }, gridCell(1f, 42))
-        playback.addView(button("Play / Pause") { if (player.isPlaying) player.pause() else player.start() }, gridCell(1f, 42))
-        playback.addView(button("Next") { playClip((currentIndex() + 1).coerceAtMost(clips.lastIndex)) }, gridCell(1f, 42))
-        page.addView(playback)
+        val playerControls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(3), 0, 0, 0)
+        }
+        playerControls.addView(button("Previous") {
+            playClip((currentIndex() - 1).coerceAtLeast(0))
+        }, LinearLayout.LayoutParams(-1, dp(64)).apply { bottomMargin = dp(3) })
+        playPauseButton = button("Play") {
+            if (player.isPlaying) {
+                player.pause()
+                playPauseButton.text = "Play"
+            } else {
+                playerPoster.visibility = View.GONE
+                player.start()
+                playPauseButton.text = "Pause"
+            }
+        }
+        playerControls.addView(playPauseButton, LinearLayout.LayoutParams(-1, dp(64)).apply {
+            bottomMargin = dp(3)
+        })
+        playerControls.addView(button("Next") {
+            playClip((currentIndex() + 1).coerceAtMost(clips.lastIndex))
+        }, LinearLayout.LayoutParams(-1, dp(64)))
+        playerRow.addView(playerControls, LinearLayout.LayoutParams(dp(104), dp(198)))
+        page.addView(playerRow, LinearLayout.LayoutParams(-1, dp(224)).apply {
+            topMargin = dp(6); bottomMargin = dp(4)
+        })
 
         status = TextView(this).apply {
             text = "No videos imported"
@@ -104,12 +151,12 @@ class MainActivity : Activity() {
 
         page.addView(sectionTitle("STORYBOARD"))
         val actions1 = GridLayout(this).apply { columnCount = 6 }
-        actions1.addView(button("Select All") { selectedFrames.clear(); selectedFrames.addAll(frames.indices); refreshStoryboardSelection() }, gridCell(1f, 44))
-        actions1.addView(button("Invert") { frames.indices.forEach { if (!selectedFrames.add(it)) selectedFrames.remove(it) }; refreshStoryboardSelection() }, gridCell(1f, 44))
-        actions1.addView(button("Delete") { deleteSelectedClips() }, gridCell(1f, 44))
-        actions1.addView(button("Range +") { rangeMode = 1; rangeAnchor = -1; status.text = "Range selection: tap start, then end" }, gridCell(1f, 44))
-        actions1.addView(button("Range −") { rangeMode = -1; rangeAnchor = -1; status.text = "Range deselection: tap start, then end" }, gridCell(1f, 44))
-        actions1.addView(button("Show All") { selectedFrames.clear(); rangeMode = 0; refreshStoryboardSelection() }, gridCell(1f, 44))
+        actions1.addView(button("Select All") { selectedFrames.clear(); selectedFrames.addAll(frames.indices); refreshStoryboardSelection() }, gridCell(1f, 56))
+        actions1.addView(button("Invert") { frames.indices.forEach { if (!selectedFrames.add(it)) selectedFrames.remove(it) }; refreshStoryboardSelection() }, gridCell(1f, 56))
+        actions1.addView(button("Delete") { deleteSelectedClips() }, gridCell(1f, 56))
+        actions1.addView(button("Range +") { rangeMode = 1; rangeAnchor = -1; status.text = "Range selection: tap start, then end" }, gridCell(1f, 56))
+        actions1.addView(button("Range −") { rangeMode = -1; rangeAnchor = -1; status.text = "Range deselection: tap start, then end" }, gridCell(1f, 56))
+        actions1.addView(button("Show All") { selectedFrames.clear(); rangeMode = 0; rangeAnchor = -1; refreshStoryboardSelection() }, gridCell(1f, 56))
         page.addView(actions1)
 
         val actions2 = GridLayout(this).apply { columnCount = 5 }
@@ -117,24 +164,35 @@ class MainActivity : Activity() {
             intervalSeconds = listOf(3, 5, 10, 15, 30, 60)[it]
             rebuildStoryboard()
         }
-        columnSpinner = spinner(listOf("2 Col", "3 Col", "4 Col", "5 Col"), 1) {
-            columns = it + 2
+        columnSpinner = spinner((1..15).map { "$it Col" }, 2) {
+            columns = it + 1
             rebuildStoryboard()
         }
-        actions2.addView(timeSpinner, gridCell(1.2f, 44))
-        actions2.addView(columnSpinner, gridCell(1.2f, 44))
-        actions2.addView(button("Top") { storyboardScroll.post { storyboardScroll.smoothScrollTo(0, 0) } }, gridCell(0.9f, 44))
-        actions2.addView(button("Middle") { storyboardScroll.post { storyboardScroll.smoothScrollTo(0, storyboardGrid.height / 2) } }, gridCell(0.9f, 44))
-        actions2.addView(button("Bottom") { storyboardScroll.post { storyboardScroll.fullScroll(View.FOCUS_DOWN) } }, gridCell(0.9f, 44))
+        actions2.addView(timeSpinner, gridCell(1.2f, 56))
+        actions2.addView(columnSpinner, gridCell(1.2f, 56))
+        actions2.addView(button("Top") { storyboardScroll.post { storyboardScroll.smoothScrollTo(0, 0) } }, gridCell(0.9f, 56))
+        actions2.addView(button("Middle") { storyboardScroll.post { storyboardScroll.smoothScrollTo(0, storyboardGrid.height / 2) } }, gridCell(0.9f, 56))
+        actions2.addView(button("Bottom") { storyboardScroll.post { storyboardScroll.fullScroll(View.FOCUS_DOWN) } }, gridCell(0.9f, 56))
         page.addView(actions2)
 
+        val storyboardRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         storyboardScroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = true
+            isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
         storyboardGrid = GridLayout(this).apply { columnCount = columns; useDefaultMargins = false }
         storyboardScroll.addView(storyboardGrid)
-        page.addView(storyboardScroll, LinearLayout.LayoutParams(-1, 520))
+        storyboardRow.addView(storyboardScroll, LinearLayout.LayoutParams(0, dp(520), 1f))
+        storyboardHandle = ScrollHandleView(this, storyboardScroll, storyboardGrid)
+        storyboardRow.addView(storyboardHandle, LinearLayout.LayoutParams(dp(24), dp(520)))
+        storyboardScroll.viewTreeObserver.addOnScrollChangedListener { storyboardHandle.invalidate() }
+        storyboardGrid.viewTreeObserver.addOnGlobalLayoutListener { storyboardHandle.invalidate() }
+        page.addView(storyboardRow)
 
         val foot = TextView(this).apply {
             text = "Fast Clips • Temporary frame previews"
@@ -153,7 +211,7 @@ class MainActivity : Activity() {
         }
 
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
-        text = label; textSize = 10.5f; isAllCaps = false
+        text = label; textSize = 11.5f; isAllCaps = false
         setPadding(1, 1, 1, 1); minWidth = 0; minimumWidth = 0
         setOnClickListener { action() }
     }
@@ -166,12 +224,36 @@ class MainActivity : Activity() {
 
     private fun spinner(items: List<String>, selected: Int, onChange: (Int) -> Unit) =
         Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, items)
+            val yellow = Color.rgb(255, 210, 35)
+            val dark = Color.rgb(18, 24, 39)
+            adapter = object : ArrayAdapter<String>(
+                this@MainActivity, android.R.layout.simple_spinner_item, items
+            ) {
+                private fun label(position: Int, parent: android.view.ViewGroup?): TextView {
+                    return TextView(this@MainActivity).apply {
+                        text = getItem(position) ?: ""
+                        setTextColor(yellow)
+                        textSize = 15f
+                        gravity = Gravity.CENTER
+                        setPadding(dp(8), dp(8), dp(8), dp(8))
+                        setBackgroundColor(dark)
+                        maxLines = 1
+                    }
+                }
+                override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View =
+                    label(position, parent)
+                override fun getDropDownView(position: Int, convertView: View?, parent: android.view.ViewGroup): View =
+                    label(position, parent)
+            }
             setSelection(selected)
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = onChange(position)
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    (view as? TextView)?.setTextColor(yellow)
+                    onChange(position)
+                }
             }
+            setBackgroundColor(dark)
         }
 
     private fun importVideos() {
@@ -211,18 +293,81 @@ class MainActivity : Activity() {
             outputTree = tree
             val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             try { contentResolver.takePersistableUriPermission(tree, flags) } catch (_: Exception) {}
-            exportVideos()
+            prefs.edit().putString("output_tree_uri", tree.toString()).apply()
+            if (::outputLocationLabel.isInitialized) {
+                outputLocationLabel.text = "Saved output location:\\n${tree}"
+            }
+            Toast.makeText(this, "Output location saved", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun currentIndex() = clips.indexOfFirst { it.uri == player.tag }
 
-    private fun playClip(index: Int) {
+    private fun playClip(index: Int, seekMs: Long = 0L) {
         if (index !in clips.indices) return
-        player.tag = clips[index].uri
-        player.setVideoURI(clips[index].uri)
-        player.setOnPreparedListener { mp -> mp.isLooping = false; player.start() }
-        status.text = "${clips[index].name} • ${formatTime(clips[index].durationMs)}"
+        val clip = clips[index]
+        playerRequestId++
+        val requestId = playerRequestId
+        player.tag = clip.uri
+        playerPoster.visibility = View.GONE
+        player.setOnPreparedListener { mp ->
+            if (requestId != playerRequestId) return@setOnPreparedListener
+            mp.isLooping = false
+            if (seekMs > 0L) player.seekTo(seekMs.coerceAtMost(clip.durationMs).toInt())
+            player.start()
+            if (::playPauseButton.isInitialized) playPauseButton.text = "Pause"
+        }
+        player.setOnErrorListener { _, _, _ ->
+            status.text = "Unable to play this video on this device"
+            true
+        }
+        player.setVideoURI(clip.uri)
+        status.text = "${clip.name} • ${formatTime(clip.durationMs)}"
+    }
+
+    private fun showPlayerFrame(frame: FrameItem) {
+        if (frame.clipIndex !in clips.indices) return
+        val requestId = ++playerRequestId
+        val clip = clips[frame.clipIndex]
+        player.pause()
+        playerPoster.visibility = View.VISIBLE
+        playerPoster.setImageDrawable(null)
+
+        Thread {
+            val bitmap = try {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(this, clip.uri)
+                    retriever.getFrameAtTime(
+                        frame.timeMs * 1000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST
+                    )
+                } finally {
+                    retriever.release()
+                }
+            } catch (_: Exception) { null }
+
+            runOnUiThread {
+                if (requestId != playerRequestId) return@runOnUiThread
+                if (bitmap != null) playerPoster.setImageBitmap(bitmap)
+                player.tag = clip.uri
+                player.setOnPreparedListener { mp ->
+                    if (requestId != playerRequestId) return@setOnPreparedListener
+                    mp.isLooping = false
+                    player.seekTo(frame.timeMs.coerceAtMost(clip.durationMs).toInt())
+                    player.start()
+                    if (::playPauseButton.isInitialized) playPauseButton.text = "Pause"
+                    player.postDelayed({
+                        if (requestId == playerRequestId) playerPoster.visibility = View.GONE
+                    }, 250)
+                }
+                player.setOnErrorListener { _, _, _ ->
+                    status.text = "Preview image shown • video playback is not supported"
+                    true
+                }
+                player.setVideoURI(clip.uri)
+            }
+        }.start()
     }
 
     private fun rebuildAll() {
@@ -252,36 +397,40 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 setPadding(2, 2, 2, 2)
-                setBackgroundColor(if (index in selectedFrames) Color.rgb(112, 83, 23) else Color.rgb(43, 57, 78))
+                setBackgroundColor(
+                    when {
+                        index == rangeAnchor -> Color.rgb(155, 92, 24)
+                        index in selectedFrames -> Color.rgb(112, 83, 23)
+                        else -> Color.rgb(43, 57, 78)
+                    }
+                )
             }
             val image = ImageView(this).apply {
                 setBackgroundColor(Color.BLACK)
                 scaleType = ImageView.ScaleType.CENTER_CROP
             }
             val label = TextView(this).apply {
-                text = "${frame.label}  ${if (index in selectedFrames) "✓" else ""}"
+                text = "${frame.label}  ${if (index == rangeAnchor) "START" else if (index in selectedFrames) "✓" else ""}"
                 setTextColor(Color.WHITE); textSize = 10f; gravity = Gravity.CENTER
             }
-            tile.addView(image, LinearLayout.LayoutParams(-1, 66))
+            tile.addView(image, LinearLayout.LayoutParams(-1, 82))
             tile.addView(label, LinearLayout.LayoutParams(-1, 24))
-            tile.setOnClickListener { onFrameTap(index); label.text = "${frame.label}  ${if (index in selectedFrames) "✓" else ""}"; tile.setBackgroundColor(if (index in selectedFrames) Color.rgb(112,83,23) else Color.rgb(43,57,78)) }
-            val tileWidth = ((storyboardGrid.width.takeIf { it > 0 }
-                ?: (resources.displayMetrics.widthPixels - dp(16))) - dp(columns * 2)) / columns
+            tile.setOnClickListener { onFrameTap(index) }
             val rowIndex = index / columns
             val columnIndex = index % columns
             storyboardGrid.addView(tile, GridLayout.LayoutParams().apply {
-                width = tileWidth.coerceAtLeast(dp(48))
-                height = dp(96)
+                width = 0
+                height = dp(112)
                 rowSpec = GridLayout.spec(rowIndex)
-                columnSpec = GridLayout.spec(columnIndex)
-                setMargins(dp(1), dp(1), dp(1), dp(1))
+                columnSpec = GridLayout.spec(columnIndex, 1f)
+                setMargins(dp(2), dp(2), dp(2), dp(2))
             })
             Thread {
                 val bmp = try {
                     val r = MediaMetadataRetriever()
                     r.setDataSource(this, clips[frame.clipIndex].uri)
                     val result = r.getFrameAtTime(frame.timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    r.release(); result
+                     r.release(); result
                 } catch (_: Exception) { null }
                 runOnUiThread {
                     if (bmp != null) image.setImageBitmap(Bitmap.createScaledBitmap(bmp, 240, 135, true))
@@ -298,26 +447,42 @@ class MainActivity : Activity() {
     }
 
     private fun onFrameTap(index: Int) {
+        if (index !in frames.indices) return
+        val frame = frames[index]
         if (rangeMode != 0) {
             if (rangeAnchor < 0) {
                 rangeAnchor = index
-                status.text = "Range start selected • now tap the end"
-            } else {
-                val start = minOf(rangeAnchor, index)
-                val end = maxOf(rangeAnchor, index)
-                for (i in start..end) {
-                    if (rangeMode > 0) selectedFrames.add(i) else selectedFrames.remove(i)
-                }
-                rangeAnchor = -1; rangeMode = 0
-                refreshStoryboardSelection()
+                rebuildStoryboard()
+                status.text = "Range start: ${frame.label} • tap the end in the same video"
+                showPlayerFrame(frame)
                 return
             }
-        } else {
-            if (!selectedFrames.add(index)) selectedFrames.remove(index)
+            val anchorFrame = frames.getOrNull(rangeAnchor)
+            if (anchorFrame == null || anchorFrame.clipIndex != frame.clipIndex) {
+                rangeAnchor = index
+                rebuildStoryboard()
+                status.text = "Choose the end in the same video • new start: ${frame.label}"
+                showPlayerFrame(frame)
+                return
+            }
+            val start = minOf(rangeAnchor, index)
+            val end = maxOf(rangeAnchor, index)
+            for (i in start..end) {
+                if (frames[i].clipIndex != frame.clipIndex) continue
+                if (rangeMode > 0) selectedFrames.add(i) else selectedFrames.remove(i)
+            }
+            rangeAnchor = -1
+            rangeMode = 0
+            rebuildStoryboard()
+            status.text = if (selectedFrames.isEmpty()) "No storyboard frames selected" else "${selectedFrames.size} storyboard frame(s) selected"
+            showPlayerFrame(frame)
+            return
         }
-        val frame = frames[index]
-        playClip(frame.clipIndex)
-        player.seekTo(frame.timeMs.coerceAtMost(clips[frame.clipIndex].durationMs).toInt())
+
+        if (!selectedFrames.add(index)) selectedFrames.remove(index)
+        refreshStoryboardSelection()
+        showPlayerFrame(frame)
+        status.text = "${clips[frame.clipIndex].name} • ${formatTime(frame.timeMs)} • ${selectedFrames.size} selected"
     }
 
     private fun refreshStoryboardSelection() {
@@ -342,54 +507,194 @@ class MainActivity : Activity() {
     }
 
     private fun showOutputSettings() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(18, 8, 18, 8) }
-        val folder = EditText(this).apply { hint = "Output folder name"; setText(outputFolderName) }
-        box.addView(TextView(this).apply { text = "Destination folder will be created inside the storage location you choose." })
-        box.addView(folder)
-        AlertDialog.Builder(this).setTitle("Output")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(8))
+        }
+        outputLocationLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            text = if (outputTree == null) {
+                "No output location selected"
+            } else {
+                "Saved output location:\\n${outputTree.toString()}"
+            }
+            setPadding(0, 0, 0, dp(12))
+        }
+        box.addView(outputLocationLabel)
+        val saveAs = button("Save As") { chooseOutputLocation() }
+        box.addView(saveAs, LinearLayout.LayoutParams(-1, dp(58)))
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Output")
             .setView(box)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Choose folder & Export") { _, _ ->
-                outputFolderName = folder.text.toString().trim().ifBlank { "Fast Clips Folder" }
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+            .setNegativeButton("Close", null)
+            .setPositiveButton("Export", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (outputTree == null) {
+                    Toast.makeText(this, "Choose a location with Save As first", Toast.LENGTH_LONG).show()
+                } else {
+                    dialog.dismiss()
+                    exportVideos()
                 }
-                startActivityForResult(intent, pickOutputTree)
-            }.show()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun chooseOutputLocation() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+        }
+        startActivityForResult(intent, pickOutputTree)
+    }
+
+    private data class ExportSegment(val clipIndex: Int, val startMs: Long, val endMs: Long)
+
+    private fun buildExportSegments(): List<ExportSegment> {
+        if (selectedFrames.isEmpty()) return emptyList()
+        val chosen = selectedFrames.filter { it in frames.indices }.sorted()
+        val groups = mutableListOf<MutableList<Int>>()
+        chosen.forEach { index ->
+            val frame = frames[index]
+            val lastGroup = groups.lastOrNull()
+            val lastIndex = lastGroup?.lastOrNull()
+            val canJoin = lastIndex != null &&
+                frames[lastIndex].clipIndex == frame.clipIndex &&
+                index == lastIndex + 1
+            if (canJoin) lastGroup!!.add(index) else groups.add(mutableListOf(index))
+        }
+        return groups.mapNotNull { group ->
+            val first = frames[group.first()]
+            val last = frames[group.last()]
+            val startMs = first.timeMs
+            val endMs = minOf(
+                clips[first.clipIndex].durationMs,
+                last.timeMs + intervalSeconds * 1000L
+            )
+            if (endMs > startMs) ExportSegment(first.clipIndex, startMs, endMs) else null
+        }
     }
 
     private fun exportVideos() {
         val tree = outputTree ?: return
-        val indices = if (selectedClips.isEmpty()) clips.indices.toList() else selectedClips.sorted()
-        if (indices.isEmpty()) {
-            Toast.makeText(this, "Import videos first", Toast.LENGTH_SHORT).show(); return
+        val segments = buildExportSegments()
+        if (segments.isEmpty()) {
+            Toast.makeText(this, "Select storyboard frames before exporting", Toast.LENGTH_LONG).show()
+            return
         }
         Thread {
             try {
                 val rootDocId = DocumentsContract.getTreeDocumentId(tree)
-                val rootDoc = DocumentsContract.buildDocumentUriUsingTree(tree, rootDocId)
-                val folderUri = DocumentsContract.createDocument(contentResolver, rootDoc, DocumentsContract.Document.MIME_TYPE_DIR, outputFolderName)
-                    ?: throw IllegalStateException("Could not create output folder")
+                val folderUri = DocumentsContract.buildDocumentUriUsingTree(tree, rootDocId)
                 var completed = 0
-                indices.forEach { i ->
-                    val clip = clips[i]
-                    val temp = File(cacheDir, "fastclips_${System.currentTimeMillis()}_$i.mp4")
-                    remuxToMp4(clip.uri, temp)
-                    val outUri = DocumentsContract.createDocument(contentResolver, folderUri, "video/mp4", safeName(clip.name) + ".mp4")
-                        ?: throw IllegalStateException("Could not create output file")
+                segments.forEachIndexed { ordinal, segment ->
+                    val clip = clips[segment.clipIndex]
+                    val temp = File(cacheDir, "fastclips_${System.currentTimeMillis()}_$ordinal.mp4")
+                    remuxToMp4(clip.uri, temp, segment.startMs, segment.endMs)
+                    val filename = "${safeName(clip.name)}_${formatTime(segment.startMs).replace(':','-')}_${formatTime(segment.endMs).replace(':','-')}.mp4"
+                    val outUri = DocumentsContract.createDocument(
+                        contentResolver, folderUri, "video/mp4", filename
+                    ) ?: throw IllegalStateException("Could not create output file")
+
+
+
                     contentResolver.openOutputStream(outUri)?.use { output ->
                         FileInputStream(temp).use { input -> input.copyTo(output) }
                     } ?: throw IllegalStateException("Could not write output file")
-                    temp.delete(); completed++
+                    temp.delete()
+                    completed++
                 }
-                runOnUiThread { Toast.makeText(this, "$completed video(s) exported to $outputFolderName", Toast.LENGTH_LONG).show() }
+                runOnUiThread {
+                    Toast.makeText(this, "$completed selected segment(s) saved", Toast.LENGTH_LONG).show()
+                }
             } catch (e: Exception) {
-                runOnUiThread { Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_LONG).show() }
+                runOnUiThread {
+                    Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
         }.start()
     }
 
-    private fun remuxToMp4(source: Uri, target: File) {
+    private inner class ScrollHandleView(
+        context: android.content.Context,
+        private val scroll: ScrollView,
+        private val content: View
+    ) : View(context) {
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(55, 65, 82)
+            style = Paint.Style.FILL
+        }
+        private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(255, 195, 35)
+            style = Paint.Style.FILL
+        }
+        private var dragging = false
+        private var dragOffset = 0f
+        private var thumbTop = 0f
+        private var thumbHeight = 0f
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val left = w * 0.32f
+            val right = w * 0.72f
+            canvas.drawRoundRect(RectF(left, 0f, right, h), w, w, trackPaint)
+            val range = (content.height - scroll.height).coerceAtLeast(0)
+            thumbHeight = if (range == 0) h else
+                (h * scroll.height.toFloat() / content.height.coerceAtLeast(1)).coerceIn(dp(58).toFloat(), h)
+            val travel = (h - thumbHeight).coerceAtLeast(0f)
+            thumbTop = if (range == 0) 0f else travel * scroll.scrollY.toFloat() / range
+            canvas.drawRoundRect(
+                RectF(left - dp(3), thumbTop, right + dp(3), thumbTop + thumbHeight),
+                w, w, thumbPaint
+            )
+        }
+
+        override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+            val h = height.toFloat().coerceAtLeast(1f)
+            val range = (content.height - scroll.height).coerceAtLeast(0)
+            if (range == 0) return true
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    dragging = true
+                    dragOffset = if (event.y in thumbTop..(thumbTop + thumbHeight)) {
+                        event.y - thumbTop
+                    } else {
+                        thumbHeight / 2f
+                    }
+                    updateScroll(event.y, h, range)
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (dragging) updateScroll(event.y, h, range)
+                    return true
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+            }
+            return true
+        }
+
+        private fun updateScroll(y: Float, heightPx: Float, range: Int) {
+            val travel = (heightPx - thumbHeight).coerceAtLeast(1f)
+            val top = (y - dragOffset).coerceIn(0f, travel)
+            scroll.scrollTo(0, (top / travel * range).toInt())
+            invalidate()
+        }
+    }
+
+    private fun remuxToMp4(source: Uri, target: File, startMs: Long, endMs: Long) {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
         try {
@@ -404,14 +709,24 @@ class MainActivity : Activity() {
                     trackMap[i] = muxer.addTrack(format)
                 }
             }
+            if (trackMap.isEmpty()) throw IllegalStateException("No supported audio/video tracks")
             muxer.start()
-            val buffer = ByteBuffer.allocate(2 * 1024 * 1024)
+            extractor.seekTo(startMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val buffer = ByteBuffer.allocate(4 * 1024 * 1024)
             val info = MediaCodec.BufferInfo()
+            val basePtsUs = extractor.sampleTime.coerceAtLeast(0L)
             while (true) {
-                  info.offset = 0
+                info.offset = 0
                 info.size = extractor.readSampleData(buffer, 0)
                 if (info.size < 0) break
-                info.presentationTimeUs = extractor.sampleTime
+                val sampleTimeUs = extractor.sampleTime
+                if (sampleTimeUs >= endMs * 1000L) break
+                if (sampleTimeUs < basePtsUs) {
+                    extractor.advance()
+                    continue
+                }
+                // Output timestamps are normalized to the preceding video sync sample.
+                info.presentationTimeUs = sampleTimeUs - basePtsUs
                 info.flags = extractor.sampleFlags
                 val outputTrack = trackMap[extractor.sampleTrackIndex]
                 if (outputTrack != null) muxer.writeSampleData(outputTrack, buffer, info)
@@ -425,7 +740,7 @@ class MainActivity : Activity() {
     }
 
     private fun showSettings() {
-        val options = arrayOf("Output folder name", "Storyboard interval", "Storyboard columns")
+        val options = arrayOf("Output location (Save As)", "Storyboard interval", "Storyboard columns")
         AlertDialog.Builder(this).setTitle("Settings")
             .setItems(options) { _, which ->
                 when (which) {
