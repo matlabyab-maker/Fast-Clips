@@ -398,20 +398,52 @@ class MainActivity : Activity() {
             val trackMap = mutableMapOf<Int, Int>()
             for (i in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(i)
-private fun showSettings() {
-    val options = arrayOf("Output folder name", "Storyboard interval", "Storyboard columns")
-    AlertDialog.Builder(this).setTitle("Settings")
-        .setItems(options) { _, which ->
-            when (which) {
-                0 -> showOutputSettings()
-                1 -> timeSpinner.performClick()
-                2 -> columnSpinner.performClick()
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                    extractor.selectTrack(i)
+                    trackMap[i] = muxer.addTrack(format)
+                }
             }
-        }.show()
+            muxer.start()
+            val buffer = ByteBuffer.allocate(2 * 1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                info.offset = 0
+                info.size = extractor.readSampleData(buffer, 0)
+                if (info.size < 0) break
+                info.presentationTimeUs = extractor.sampleTime
+                info.flags = extractor.sampleFlags
+                val outputTrack = trackMap[extractor.sampleTrackIndex]
+                if (outputTrack != null) muxer.writeSampleData(outputTrack, buffer, info)
+                extractor.advance()
+            }
+            muxer.stop()
+        } finally {
+            try { muxer?.release() } catch (_: Exception) {}
+            extractor.release()
+        }
+    }
+
+    private fun showSettings() {
+        val options = arrayOf("Output folder name", "Storyboard interval", "Storyboard columns")
+        AlertDialog.Builder(this).setTitle("Settings")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showOutputSettings()
+                    1 -> timeSpinner.performClick()
+                    2 -> columnSpinner.performClick()
+                }
+            }.show()
+    }
+
+    private fun formatTime(ms: Long): String {
+        val total = ms / 1000
+        return "%02d:%02d".format(total / 60, total % 60)
+    }
+
+    private fun safeName(value: String): String =
+        value.replace(Regex("[\\\\/:*?\\\"<>|]"), "_").ifBlank { "Video" }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
 }
-
-private fun safeName(value: String): String =
-    value.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "Video" }
-
-private fun dp(value: Int): Int =
-    (value * resources.displayMetrics.density).toInt()
