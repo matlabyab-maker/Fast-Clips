@@ -27,6 +27,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import kotlin.math.ceil
+import java.util.concurrent.Executors
 
 data class Clip(val uri: Uri, val name: String, val durationMs: Long)
 data class FrameItem(val clipIndex: Int, val timeMs: Long, val label: String)
@@ -34,12 +35,12 @@ data class FrameItem(val clipIndex: Int, val timeMs: Long, val label: String)
 class MainActivity : Activity() {
     private val clips = mutableListOf<Clip>()
     private val frames = mutableListOf<FrameItem>()
-    private val selectedClips = mutableSetOf<Int>()
+    private val deletedFrameKeys = mutableSetOf<String>()
+    private val thumbnailExecutor = Executors.newFixedThreadPool(2)
     private val selectedFrames = mutableSetOf<Int>()
     private lateinit var player: VideoView
     private lateinit var playerPoster: ImageView
     private lateinit var status: TextView
-    private lateinit var clipGrid: GridLayout
     private lateinit var storyboardGrid: GridLayout
     private lateinit var storyboardScroll: ScrollView
     private lateinit var storyboardHandle: ScrollHandleView
@@ -49,8 +50,8 @@ class MainActivity : Activity() {
     private lateinit var columnSpinner: Spinner
     private var columns = 3
     private var intervalSeconds = 3
-    private var rangeMode = 0 // 0 off, 1 select, -1 deselect
     private var rangeAnchor = -1
+    private var rangeSelectMode = true
     private var playerRequestId = 0
     private var outputTree: Uri? = null
     private val prefs by lazy { getSharedPreferences("fast_clips_settings", MODE_PRIVATE) }
@@ -71,14 +72,6 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(8, 8, 8, 10)
             setBackgroundColor(Color.rgb(18, 24, 39))
-        }
-        val pageScroll = ScrollView(this).apply {
-            isFillViewport = true
-            isVerticalScrollBarEnabled = true
-            isHorizontalScrollBarEnabled = false
-            isScrollbarFadingEnabled = false
-            scrollBarSize = dp(10)
-            addView(page)
         }
 
         val top = GridLayout(this).apply { columnCount = 4; rowCount = 1 }
@@ -116,11 +109,12 @@ class MainActivity : Activity() {
         playerControls.addView(button("Previous") {
             playClip((currentIndex() - 1).coerceAtLeast(0))
         }, LinearLayout.LayoutParams(-1, dp(64)).apply { bottomMargin = dp(3) })
-        playPauseButton = button("Play") {
+        playPauseButton = button("Play / Pause") {
             if (player.isPlaying) {
                 player.pause()
                 playPauseButton.text = "Play"
             } else {
+                if (clips.isEmpty()) return@button
                 playerPoster.visibility = View.GONE
                 player.start()
                 playPauseButton.text = "Pause"
@@ -144,19 +138,12 @@ class MainActivity : Activity() {
         }
         page.addView(status)
 
-        val clipTitle = sectionTitle("VIDEOS")
-        page.addView(clipTitle)
-        clipGrid = GridLayout(this).apply { columnCount = 2; alignmentMode = GridLayout.ALIGN_BOUNDS }
-        page.addView(clipGrid, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
-
         page.addView(sectionTitle("STORYBOARD"))
-        val actions1 = GridLayout(this).apply { columnCount = 6 }
+        val actions1 = GridLayout(this).apply { columnCount = 4 }
         actions1.addView(button("Select All") { selectedFrames.clear(); selectedFrames.addAll(frames.indices); refreshStoryboardSelection() }, gridCell(1f, 56))
         actions1.addView(button("Invert") { frames.indices.forEach { if (!selectedFrames.add(it)) selectedFrames.remove(it) }; refreshStoryboardSelection() }, gridCell(1f, 56))
         actions1.addView(button("Delete") { deleteSelectedClips() }, gridCell(1f, 56))
-        actions1.addView(button("Range +") { rangeMode = 1; rangeAnchor = -1; status.text = "Range selection: tap start, then end" }, gridCell(1f, 56))
-        actions1.addView(button("Range −") { rangeMode = -1; rangeAnchor = -1; status.text = "Range deselection: tap start, then end" }, gridCell(1f, 56))
-        actions1.addView(button("Show All") { selectedFrames.clear(); rangeMode = 0; rangeAnchor = -1; refreshStoryboardSelection() }, gridCell(1f, 56))
+        actions1.addView(button("Show All") { selectedFrames.clear(); rangeAnchor = -1; refreshStoryboardSelection() }, gridCell(1f, 56))
         page.addView(actions1)
 
         val actions2 = GridLayout(this).apply { columnCount = 5 }
@@ -187,19 +174,19 @@ class MainActivity : Activity() {
         }
         storyboardGrid = GridLayout(this).apply { columnCount = columns; useDefaultMargins = false }
         storyboardScroll.addView(storyboardGrid)
-        storyboardRow.addView(storyboardScroll, LinearLayout.LayoutParams(0, dp(520), 1f))
+        storyboardRow.addView(storyboardScroll, LinearLayout.LayoutParams(0, 0, 1f))
         storyboardHandle = ScrollHandleView(this, storyboardScroll, storyboardGrid)
-        storyboardRow.addView(storyboardHandle, LinearLayout.LayoutParams(dp(24), dp(520)))
+        storyboardRow.addView(storyboardHandle, LinearLayout.LayoutParams(dp(24), -1))
         storyboardScroll.viewTreeObserver.addOnScrollChangedListener { storyboardHandle.invalidate() }
         storyboardGrid.viewTreeObserver.addOnGlobalLayoutListener { storyboardHandle.invalidate() }
-        page.addView(storyboardRow)
+        page.addView(storyboardRow, LinearLayout.LayoutParams(-1, 0, 1f))
 
         val foot = TextView(this).apply {
             text = "Fast Clips • Temporary frame previews"
             setTextColor(Color.LTGRAY); textSize = 11f; gravity = Gravity.CENTER; setPadding(4, 8, 4, 4)
         }
         page.addView(foot)
-        setContentView(pageScroll)
+        setContentView(page)
         rebuildStoryboard()
     }
 
@@ -309,16 +296,34 @@ class MainActivity : Activity() {
         playerRequestId++
         val requestId = playerRequestId
         player.tag = clip.uri
-        playerPoster.visibility = View.GONE
+        player.pause()
+        playerPoster.visibility = View.VISIBLE
+        playerPoster.setImageDrawable(null)
+        thumbnailExecutor.execute {
+            val bitmap = try {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(this, clip.uri)
+                    retriever.getFrameAtTime(seekMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } finally { retriever.release() }
+            } catch (_: Exception) { null }
+            runOnUiThread {
+                if (requestId != playerRequestId) return@runOnUiThread
+                if (bitmap != null) playerPoster.setImageBitmap(bitmap)
+            }
+        }
         player.setOnPreparedListener { mp ->
             if (requestId != playerRequestId) return@setOnPreparedListener
             mp.isLooping = false
             if (seekMs > 0L) player.seekTo(seekMs.coerceAtMost(clip.durationMs).toInt())
-            player.start()
-            if (::playPauseButton.isInitialized) playPauseButton.text = "Pause"
+            player.pause()
+            if (::playPauseButton.isInitialized) playPauseButton.text = "Play"
         }
-        player.setOnErrorListener { _, _, _ ->
-            status.text = "Unable to play this video on this device"
+        player.setOnErrorListener { _, what, extra ->
+            status.text = "Video playback error ($what/$extra). Preview frame remains visible."
+            playerPoster.visibility = View.VISIBLE
+            if (::playPauseButton.isInitialized) playPauseButton.text = "Play"
             true
         }
         player.setVideoURI(clip.uri)
@@ -332,21 +337,15 @@ class MainActivity : Activity() {
         player.pause()
         playerPoster.visibility = View.VISIBLE
         playerPoster.setImageDrawable(null)
-
-        Thread {
+        thumbnailExecutor.execute {
             val bitmap = try {
                 val retriever = MediaMetadataRetriever()
                 try {
                     retriever.setDataSource(this, clip.uri)
-                    retriever.getFrameAtTime(
-                        frame.timeMs * 1000L,
-                        MediaMetadataRetriever.OPTION_CLOSEST
-                    )
-                } finally {
-                    retriever.release()
-                }
+                    retriever.getFrameAtTime(frame.timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                        ?: retriever.getFrameAtTime(frame.timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } finally { retriever.release() }
             } catch (_: Exception) { null }
-
             runOnUiThread {
                 if (requestId != playerRequestId) return@runOnUiThread
                 if (bitmap != null) playerPoster.setImageBitmap(bitmap)
@@ -355,30 +354,21 @@ class MainActivity : Activity() {
                     if (requestId != playerRequestId) return@setOnPreparedListener
                     mp.isLooping = false
                     player.seekTo(frame.timeMs.coerceAtMost(clip.durationMs).toInt())
-                    player.start()
-                    if (::playPauseButton.isInitialized) playPauseButton.text = "Pause"
-                    player.postDelayed({
-                        if (requestId == playerRequestId) playerPoster.visibility = View.GONE
-                    }, 250)
+                    player.pause()
+                    if (::playPauseButton.isInitialized) playPauseButton.text = "Play"
                 }
-                player.setOnErrorListener { _, _, _ ->
-                    status.text = "Preview image shown • video playback is not supported"
+                player.setOnErrorListener { _, what, extra ->
+                    status.text = "Preview image shown • playback error ($what/$extra)"
+                    playerPoster.visibility = View.VISIBLE
                     true
                 }
                 player.setVideoURI(clip.uri)
+                status.text = "${clip.name} • ${formatTime(frame.timeMs)}"
             }
-        }.start()
+        }
     }
 
     private fun rebuildAll() {
-        clipGrid.removeAllViews()
-        clips.forEachIndexed { index, clip ->
-            val b = button((if (index in selectedClips) "✓ " else "") + clip.name + "\n" + formatTime(clip.durationMs)) {
-                if (!selectedClips.add(index)) selectedClips.remove(index)
-                playClip(index); rebuildAll()
-            }
-            clipGrid.addView(b, gridCell(1f, 58))
-        }
         rebuildStoryboard()
     }
 
@@ -386,7 +376,11 @@ class MainActivity : Activity() {
         frames.clear()
         clips.forEachIndexed { ci, clip ->
             val count = ceil(clip.durationMs / (intervalSeconds * 1000.0)).toInt().coerceAtLeast(1)
-            for (n in 0 until count) frames.add(FrameItem(ci, n * intervalSeconds * 1000L, "${n * intervalSeconds}s"))
+            for (n in 0 until count) {
+                val time = n * intervalSeconds * 1000L
+                val item = FrameItem(ci, time, "${n * intervalSeconds}s")
+                if (frameKey(item) !in deletedFrameKeys) frames.add(item)
+            }
         }
         selectedFrames.retainAll(frames.indices.toSet())
         storyboardGrid.removeAllViews()
@@ -407,15 +401,31 @@ class MainActivity : Activity() {
             }
             val image = ImageView(this).apply {
                 setBackgroundColor(Color.BLACK)
-                scaleType = ImageView.ScaleType.CENTER_CROP
+                scaleType = ImageView.ScaleType.FIT_CENTER
             }
             val label = TextView(this).apply {
                 text = "${frame.label}  ${if (index == rangeAnchor) "START" else if (index in selectedFrames) "✓" else ""}"
                 setTextColor(Color.WHITE); textSize = 10f; gravity = Gravity.CENTER
             }
-            tile.addView(image, LinearLayout.LayoutParams(-1, 82))
+            val preview = FrameLayout(this)
+            preview.addView(image, FrameLayout.LayoutParams(-1, -1))
+            val firstOfClip = frames.firstOrNull { it.clipIndex == frame.clipIndex } == frame
+            if (firstOfClip) {
+                val marker = View(this).apply {
+                    setBackgroundColor(Color.argb(155, 255, 65, 150))
+                }
+                preview.addView(marker, FrameLayout.LayoutParams(dp(16), dp(9), Gravity.TOP or Gravity.LEFT))
+            }
+            tile.addView(preview, LinearLayout.LayoutParams(-1, 82))
             tile.addView(label, LinearLayout.LayoutParams(-1, 24))
             tile.setOnClickListener { onFrameTap(index) }
+            tile.setOnLongClickListener {
+                rangeAnchor = index
+                rangeSelectMode = index !in selectedFrames
+                status.text = if (rangeSelectMode) "Range started • tap the last slide" else "Range removal started • tap the last slide"
+                rebuildStoryboard()
+                true
+            }
             val rowIndex = index / columns
             val columnIndex = index % columns
             storyboardGrid.addView(tile, GridLayout.LayoutParams().apply {
@@ -425,17 +435,18 @@ class MainActivity : Activity() {
                 columnSpec = GridLayout.spec(columnIndex, 1f)
                 setMargins(dp(2), dp(2), dp(2), dp(2))
             })
-            Thread {
+            thumbnailExecutor.execute {
                 val bmp = try {
                     val r = MediaMetadataRetriever()
-                    r.setDataSource(this, clips[frame.clipIndex].uri)
-                    val result = r.getFrameAtTime(frame.timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                     r.release(); result
+                    try {
+                        r.setDataSource(this, clips[frame.clipIndex].uri)
+                        r.getFrameAtTime(frame.timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    } finally { r.release() }
                 } catch (_: Exception) { null }
                 runOnUiThread {
-                    if (bmp != null) image.setImageBitmap(Bitmap.createScaledBitmap(bmp, 240, 135, true))
+                    if (bmp != null && image.parent != null) image.setImageBitmap(bmp)
                 }
-            }.start()
+            }
         }
         if (frames.isEmpty()) {
             storyboardGrid.addView(TextView(this).apply {
@@ -449,55 +460,48 @@ class MainActivity : Activity() {
     private fun onFrameTap(index: Int) {
         if (index !in frames.indices) return
         val frame = frames[index]
-        if (rangeMode != 0) {
-            if (rangeAnchor < 0) {
-                rangeAnchor = index
+        if (rangeAnchor >= 0) {
+            val anchor = rangeAnchor
+            val anchorFrame = frames.getOrNull(anchor)
+            if (anchorFrame != null && anchorFrame.clipIndex == frame.clipIndex) {
+                val first = minOf(anchor, index)
+                val last = maxOf(anchor, index)
+                for (i in first..last) {
+                    if (rangeSelectMode) selectedFrames.add(i) else selectedFrames.remove(i)
+                }
+                rangeAnchor = -1
                 rebuildStoryboard()
-                status.text = "Range start: ${frame.label} • tap the end in the same video"
-                showPlayerFrame(frame)
-                return
-            }
-            val anchorFrame = frames.getOrNull(rangeAnchor)
-            if (anchorFrame == null || anchorFrame.clipIndex != frame.clipIndex) {
+                status.text = if (rangeSelectMode) "${selectedFrames.size} frames selected" else "Range selection removed"
+            } else {
                 rangeAnchor = index
+                rangeSelectMode = index !in selectedFrames
+                status.text = "Choose the last slide from the same video"
                 rebuildStoryboard()
-                status.text = "Choose the end in the same video • new start: ${frame.label}"
-                showPlayerFrame(frame)
-                return
             }
-            val start = minOf(rangeAnchor, index)
-            val end = maxOf(rangeAnchor, index)
-            for (i in start..end) {
-                if (frames[i].clipIndex != frame.clipIndex) continue
-                if (rangeMode > 0) selectedFrames.add(i) else selectedFrames.remove(i)
-            }
-            rangeAnchor = -1
-            rangeMode = 0
-            rebuildStoryboard()
-            status.text = if (selectedFrames.isEmpty()) "No storyboard frames selected" else "${selectedFrames.size} storyboard frame(s) selected"
             showPlayerFrame(frame)
             return
         }
-
         if (!selectedFrames.add(index)) selectedFrames.remove(index)
         refreshStoryboardSelection()
         showPlayerFrame(frame)
         status.text = "${clips[frame.clipIndex].name} • ${formatTime(frame.timeMs)} • ${selectedFrames.size} selected"
     }
 
+    private fun frameKey(frame: FrameItem) = "${frame.clipIndex}:${frame.timeMs}"
+
     private fun refreshStoryboardSelection() {
         rebuildStoryboard()
     }
 
     private fun deleteSelectedClips() {
-        if (selectedClips.isEmpty()) {
-            Toast.makeText(this, "Select video cards first", Toast.LENGTH_SHORT).show()
+        if (selectedFrames.isEmpty()) {
+            Toast.makeText(this, "Select storyboard slides first", Toast.LENGTH_SHORT).show()
             return
         }
-        selectedClips.sortedDescending().forEach { if (it in clips.indices) clips.removeAt(it) }
-        selectedClips.clear(); selectedFrames.clear()
-        if (clips.isEmpty()) { player.stopPlayback(); player.tag = null } else playClip(0)
-        rebuildAll()
+        selectedFrames.sorted().forEach { index -> frames.getOrNull(index)?.let { deletedFrameKeys.add(frameKey(it)) } }
+        selectedFrames.clear()
+        rangeAnchor = -1
+        rebuildStoryboard()
     }
 
     private fun showAudioInfo() {
@@ -749,6 +753,11 @@ class MainActivity : Activity() {
                     2 -> columnSpinner.performClick()
                 }
             }.show()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        thumbnailExecutor.shutdownNow()
     }
 
     private fun formatTime(ms: Long): String {
