@@ -408,7 +408,7 @@ class MainActivity : Activity() {
             val buffer = ByteBuffer.allocate(2 * 1024 * 1024)
             val info = MediaCodec.BufferInfo()
             while (true) {
-                info.offset = 0
+                  info.offset = 0
                 info.size = extractor.readSampleData(buffer, 0)
                 if (info.size < 0) break
                 info.presentationTimeUs = extractor.sampleTime
@@ -447,3 +447,5 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 }
+
+      
