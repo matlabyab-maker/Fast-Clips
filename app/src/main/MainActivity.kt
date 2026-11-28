@@ -410,11 +410,6 @@ private fun showSettings() {
         }.show()
 }
 
-private fun formatTime(ms: Long): String {
-    val total = ms / 1000
-    return "%02d:%02d".format(total / 60, total % 60)
-}
-
 private fun safeName(value: String): String =
     value.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "Video" }
 
