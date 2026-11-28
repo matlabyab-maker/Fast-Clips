@@ -22,6 +22,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.*
+import android.text.Editable
+import android.text.TextWatcher
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -46,13 +50,14 @@ class MainActivity : Activity() {
     private lateinit var storyboardHandle: ScrollHandleView
     private lateinit var outputLocationLabel: TextView
     private lateinit var playPauseButton: Button
-    private lateinit var timeSpinner: Spinner
+    private lateinit var intervalInput: EditText
     private lateinit var columnSpinner: Spinner
     private var columns = 3
-    private var intervalSeconds = 3
+    private var intervalSeconds = 3.0
     private var rangeAnchor = -1
     private var rangeSelectMode = true
     private var playerRequestId = 0
+    private var preparedPlayerUri: Uri? = null
     private var outputTree: Uri? = null
     private val prefs by lazy { getSharedPreferences("fast_clips_settings", MODE_PRIVATE) }
 
@@ -70,7 +75,8 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(8, 8, 8, 10)
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            layoutParams = ViewGroup.LayoutParams(-1, -1)
             setBackgroundColor(Color.rgb(18, 24, 39))
         }
 
@@ -147,15 +153,43 @@ class MainActivity : Activity() {
         page.addView(actions1)
 
         val actions2 = GridLayout(this).apply { columnCount = 5 }
-        timeSpinner = spinner(listOf("3 sec", "5 sec", "10 sec", "15 sec", "30 sec", "60 sec"), 0) {
-            intervalSeconds = listOf(3, 5, 10, 15, 30, 60)[it]
-            rebuildStoryboard()
+        intervalInput = EditText(this).apply {
+            setText("3.0")
+            hint = "Interval (sec)"
+            setHintTextColor(Color.LTGRAY)
+            setTextColor(Color.rgb(255, 210, 35))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            singleLine = true
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setPadding(dp(4), 0, dp(4), 0)
+            setBackgroundColor(Color.rgb(30, 39, 57))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val value = s?.toString()?.replace(',', '.')?.toDoubleOrNull()
+                    if (value != null && value in 0.1..3600.0) {
+                        intervalSeconds = value
+                        rebuildStoryboard()
+                    }
+                }
+            })
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    clearFocus()
+                    (getSystemService(INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager)
+                        ?.hideSoftInputFromWindow(windowToken, 0)
+                    true
+                } else false
+            }
         }
         columnSpinner = spinner((1..15).map { "$it Col" }, 2) {
             columns = it + 1
             rebuildStoryboard()
         }
-        actions2.addView(timeSpinner, gridCell(1.2f, 56))
+        actions2.addView(intervalInput, gridCell(1.2f, 56))
         actions2.addView(columnSpinner, gridCell(1.2f, 56))
         actions2.addView(button("Top") { storyboardScroll.post { storyboardScroll.smoothScrollTo(0, 0) } }, gridCell(0.9f, 56))
         actions2.addView(button("Middle") { storyboardScroll.post { storyboardScroll.smoothScrollTo(0, storyboardGrid.height / 2) } }, gridCell(0.9f, 56))
@@ -173,8 +207,8 @@ class MainActivity : Activity() {
             overScrollMode = View.OVER_SCROLL_NEVER
         }
         storyboardGrid = GridLayout(this).apply { columnCount = columns; useDefaultMargins = false }
-        storyboardScroll.addView(storyboardGrid)
-        storyboardRow.addView(storyboardScroll, LinearLayout.LayoutParams(0, 0, 1f))
+        storyboardScroll.addView(storyboardGrid, ScrollView.LayoutParams(-1, -2))
+        storyboardRow.addView(storyboardScroll, LinearLayout.LayoutParams(0, -1, 1f))
         storyboardHandle = ScrollHandleView(this, storyboardScroll, storyboardGrid)
         storyboardRow.addView(storyboardHandle, LinearLayout.LayoutParams(dp(24), -1))
         storyboardScroll.viewTreeObserver.addOnScrollChangedListener { storyboardHandle.invalidate() }
@@ -260,21 +294,29 @@ class MainActivity : Activity() {
             val uris = mutableListOf<Uri>()
             data.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
             if (uris.isEmpty()) data.data?.let { uris.add(it) }
-            uris.forEach { uri ->
-                if (clips.none { it.uri == uri }) {
-                    try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        retriever.setDataSource(this, uri)
-                        val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                        val name = "Video ${clips.size + 1}"
-                        clips.add(Clip(uri, name, duration))
-                    } catch (_: Exception) {
-                    } finally { retriever.release() }
+            val freshUris = uris.distinct().filter { uri -> clips.none { it.uri == uri } }
+            if (freshUris.isNotEmpty()) {
+                status.text = "Reading video information…"
+                thumbnailExecutor.execute {
+                    val imported = freshUris.mapNotNull { uri ->
+                        try {
+                            try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+                            val retriever = MediaMetadataRetriever()
+                            try {
+                                retriever.setDataSource(this, uri)
+                                val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                                if (duration > 0L) Clip(uri, "Video", duration) else null
+                            } finally { retriever.release() }
+                        } catch (_: Exception) { null }
+                    }
+                    runOnUiThread {
+                        imported.forEach { item -> clips.add(item.copy(name = "Video ${clips.size + 1}")) }
+                        if (clips.isNotEmpty() && player.tag == null) playClip(0)
+                        rebuildAll()
+                        if (imported.isEmpty()) status.text = "Could not read selected video"
+                    }
                 }
             }
-            if (clips.isNotEmpty() && player.tag == null) playClip(0)
-            rebuildAll()
         } else if (requestCode == pickOutputTree) {
             val tree = data.data ?: return
             outputTree = tree
@@ -326,7 +368,12 @@ class MainActivity : Activity() {
             if (::playPauseButton.isInitialized) playPauseButton.text = "Play"
             true
         }
-        player.setVideoURI(clip.uri)
+        if (preparedPlayerUri != clip.uri) {
+            preparedPlayerUri = clip.uri
+            player.setVideoURI(clip.uri)
+        } else if (seekMs > 0L) {
+            player.seekTo(seekMs.coerceAtMost(clip.durationMs).toInt())
+        }
         status.text = "${clip.name} • ${formatTime(clip.durationMs)}"
     }
 
@@ -362,7 +409,12 @@ class MainActivity : Activity() {
                     playerPoster.visibility = View.VISIBLE
                     true
                 }
-                player.setVideoURI(clip.uri)
+                if (preparedPlayerUri != clip.uri) {
+                    preparedPlayerUri = clip.uri
+                    player.setVideoURI(clip.uri)
+                } else {
+                    player.seekTo(frame.timeMs.coerceAtMost(clip.durationMs).toInt())
+                }
                 status.text = "${clip.name} • ${formatTime(frame.timeMs)}"
             }
         }
@@ -375,10 +427,11 @@ class MainActivity : Activity() {
     private fun rebuildStoryboard() {
         frames.clear()
         clips.forEachIndexed { ci, clip ->
-            val count = ceil(clip.durationMs / (intervalSeconds * 1000.0)).toInt().coerceAtLeast(1)
+            val intervalMs = (intervalSeconds * 1000.0).toLong().coerceAtLeast(1L)
+            val count = ceil(clip.durationMs.toDouble() / intervalMs.toDouble()).toInt().coerceAtLeast(1)
             for (n in 0 until count) {
-                val time = n * intervalSeconds * 1000L
-                val item = FrameItem(ci, time, "${n * intervalSeconds}s")
+                val time = n.toLong() * intervalMs
+                val item = FrameItem(ci, time, "${formatInterval(n * intervalSeconds)}s")
                 if (frameKey(item) !in deletedFrameKeys) frames.add(item)
             }
         }
@@ -440,7 +493,12 @@ class MainActivity : Activity() {
                     val r = MediaMetadataRetriever()
                     try {
                         r.setDataSource(this, clips[frame.clipIndex].uri)
-                        r.getFrameAtTime(frame.timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        val raw = r.getFrameAtTime(frame.timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        if (raw != null && (raw.width > dp(240) || raw.height > dp(150))) {
+                            val ratio = minOf(dp(240).toFloat() / raw.width, dp(150).toFloat() / raw.height)
+                            Bitmap.createScaledBitmap(raw, (raw.width * ratio).toInt().coerceAtLeast(1),
+                                (raw.height * ratio).toInt().coerceAtLeast(1), true).also { if (it !== raw) raw.recycle() }
+                        } else raw
                     } finally { r.release() }
                 } catch (_: Exception) { null }
                 runOnUiThread {
@@ -454,7 +512,7 @@ class MainActivity : Activity() {
                 setTextColor(Color.LTGRAY); setPadding(10, 18, 10, 18)
             })
         }
-        status.text = if (clips.isEmpty()) "No videos imported" else "${clips.size} videos • ${frames.size} previews • interval ${intervalSeconds}s"
+        status.text = if (clips.isEmpty()) "No videos imported" else "${clips.size} videos • ${frames.size} previews • interval ${formatInterval(intervalSeconds)}s"
     }
 
     private fun onFrameTap(index: Int) {
@@ -579,7 +637,7 @@ class MainActivity : Activity() {
             val startMs = first.timeMs
             val endMs = minOf(
                 clips[first.clipIndex].durationMs,
-                last.timeMs + intervalSeconds * 1000L
+                last.timeMs + (intervalSeconds * 1000.0).toLong().coerceAtLeast(1L)
             )
             if (endMs > startMs) ExportSegment(first.clipIndex, startMs, endMs) else null
         }
@@ -749,7 +807,7 @@ class MainActivity : Activity() {
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> showOutputSettings()
-                    1 -> timeSpinner.performClick()
+                    1 -> intervalInput.requestFocus()
                     2 -> columnSpinner.performClick()
                 }
             }.show()
@@ -765,6 +823,9 @@ class MainActivity : Activity() {
         return "%02d:%02d".format(total / 60, total % 60)
     }
 
+    private fun formatInterval(value: Double): String =
+        if (value % 1.0 == 0.0) value.toLong().toString() else value.toString().trimEnd('0').trimEnd('.')
+
     private fun safeName(value: String): String =
         value.replace(Regex("[\\\\/:*?\\\"<>|]"), "_").ifBlank { "Video" }
 
@@ -773,3 +834,5 @@ class MainActivity : Activity() {
 }
 
       
+ rebuildStoryboard() {
+        fr
